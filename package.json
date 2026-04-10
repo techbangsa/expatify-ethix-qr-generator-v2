@@ -1,0 +1,30 @@
+{
+  "name": "ethix-qr-generator",
+  "version": "2.0.0",
+  "description": "Web-based bulk QR code generator - Upload CSV, generate up to 5000 QR codes with sticker templates",
+  "main": "server.js",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "generate": "node qr-generator.cjs",
+    "build": "echo 'No build step needed'"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "qr-code",
+    "qr-generator",
+    "bulk",
+    "csv",
+    "barcode",
+    "sticker"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.34.5"
+  }
+}
