@@ -403,7 +403,7 @@
         <input type="file" id="fileInput" accept=".csv,.txt" />
         <div class="upload-icon">📁</div>
         <h3>Drag & drop CSV file here</h3>
-        <p>or click to browse — Max 30,000 rows</p>
+        <p>or click to browse — Max 20,000 rows</p>
       </div>
 
       <div class="file-info" id="fileInfo">
@@ -503,7 +503,7 @@
       <ul class="docs-list">
         <li>Format file: <code>.csv</code> atau <code>.txt</code></li>
         <li>Satu data per baris (tanpa delimiter koma)</li>
-        <li>Maksimal <code>30.000</code> baris data</li>
+        <li>Maksimal <code>20.000</code> baris data</li>
         <li>Header otomatis dideteksi dan dilewati</li>
         <li>Bisa berisi URL, serial number, atau teks apapun</li>
         <li>QR code ditempatkan pada template sticker</li>
@@ -625,8 +625,8 @@
           return;
         }
 
-        if (dataLines.length > 30000) {
-          showError(`Terlalu banyak data (${dataLines.length} baris). Maksimal 30.000.`);
+        if (dataLines.length > 20000) {
+          showError(`Terlalu banyak data (${dataLines.length} baris). Maksimal 20.000.`);
           resetUpload();
           return;
         }

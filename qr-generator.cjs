@@ -14,7 +14,7 @@ const sharp = require('sharp');
 
 // Configuration
 const CONFIG = {
-  maxItems: 30000,
+  maxItems: 20000,
   outputFormat: 'png',
   stickerTemplate: path.join(__dirname, 'sticker.png'),
   // White rectangle region in sticker.png where QR code is placed

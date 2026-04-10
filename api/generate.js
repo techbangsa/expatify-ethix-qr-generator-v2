@@ -9,7 +9,7 @@ const archiver = require('archiver');
 // We use the built-in body parsing + multipart handling
 
 const CONFIG = {
-  maxItems: 30000,
+  maxItems: 20000,
   stickerTemplate: path.join(process.cwd(), 'sticker.png'),
   qrPlacement: { centerX: 865, centerY: 369, size: 490 },
   qrOptions: {
