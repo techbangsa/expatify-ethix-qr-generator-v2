@@ -378,12 +378,58 @@
       border-top: 1px solid var(--border);
     }
 
+    /* Mode Selector */
+    .mode-selector {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+
+    .mode-option {
+      cursor: pointer;
+    }
+
+    .mode-option input { display: none; }
+
+    .mode-card {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.25rem 1rem;
+      text-align: center;
+      transition: all 0.2s ease;
+    }
+
+    .mode-option input:checked + .mode-card {
+      border-color: var(--primary);
+      background: rgba(108, 92, 231, 0.08);
+    }
+
+    .mode-card:hover {
+      border-color: var(--primary);
+    }
+
+    .mode-icon { font-size: 1.75rem; margin-bottom: 0.5rem; }
+    .mode-title { font-weight: 600; font-size: 0.95rem; margin-bottom: 0.25rem; }
+    .mode-desc { color: var(--text-muted); font-size: 0.8rem; margin-bottom: 0.5rem; }
+    .mode-limit {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: rgba(108, 92, 231, 0.15);
+      color: var(--primary);
+    }
+
     /* Responsive */
     @media (max-width: 600px) {
       .container { padding: 1rem; }
       .card { padding: 1.25rem; }
       .upload-zone { padding: 2rem 1rem; }
       .header h1 { font-size: 1.5rem; }
+      .mode-selector { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -392,7 +438,29 @@
     <!-- Header -->
     <div class="header">
       <h1>⚡ Ethix QR Generator</h1>
-      <p>Upload CSV, generate QR codes on sticker templates, download as ZIP</p>
+      <p>Upload CSV, generate QR codes, download as ZIP</p>
+    </div>
+
+    <!-- Mode Selector -->
+    <div class="mode-selector">
+      <label class="mode-option">
+        <input type="radio" name="mode" value="sticker" checked>
+        <div class="mode-card">
+          <div class="mode-icon">🏷️</div>
+          <div class="mode-title">Sticker + Print Sheet</div>
+          <div class="mode-desc">QR pada template sticker + A3 print sheets</div>
+          <div class="mode-limit">Maks 5.000 baris</div>
+        </div>
+      </label>
+      <label class="mode-option">
+        <input type="radio" name="mode" value="qr-only">
+        <div class="mode-card">
+          <div class="mode-icon">📱</div>
+          <div class="mode-title">QR Code Only</div>
+          <div class="mode-desc">QR code PNG saja, tanpa template</div>
+          <div class="mode-limit">Maks 20.000 baris</div>
+        </div>
+      </label>
     </div>
 
     <!-- Upload Card -->
@@ -403,7 +471,7 @@
         <input type="file" id="fileInput" accept=".csv,.txt" />
         <div class="upload-icon">📁</div>
         <h3>Drag & drop CSV file here</h3>
-        <p>or click to browse — Max 20,000 rows</p>
+        <p id="uploadMaxText">or click to browse — Max 5.000 rows</p>
       </div>
 
       <div class="file-info" id="fileInfo">
@@ -463,7 +531,7 @@
           <div class="stat-value" id="statTime">0s</div>
           <div class="stat-label">Duration</div>
         </div>
-        <div class="stat-card">
+        <div class="stat-card" id="statSheetsCard" style="display:none;">
           <div class="stat-value" id="statSheets">0</div>
           <div class="stat-label">Print Sheets</div>
         </div>
@@ -503,11 +571,11 @@
       <ul class="docs-list">
         <li>Format file: <code>.csv</code> atau <code>.txt</code></li>
         <li>Satu data per baris (tanpa delimiter koma)</li>
-        <li>Maksimal <code>20.000</code> baris data</li>
+        <li>Mode <strong>Sticker</strong>: maks <code>5.000</code> baris — QR pada template + A3 print sheets</li>
+        <li>Mode <strong>QR Only</strong>: maks <code>20.000</code> baris — QR PNG saja</li>
         <li>Header otomatis dideteksi dan dilewati</li>
         <li>Bisa berisi URL, serial number, atau teks apapun</li>
-        <li>QR code ditempatkan pada template sticker</li>
-        <li>Hasil termasuk print sheet A3 siap cetak</li>
+        <li>Hasil dalam ZIP berisi semua QR + manifest</li>
       </ul>
 
       <div style="margin-top:1.25rem; padding:1rem; background:var(--surface2); border-radius:8px; display:flex; align-items:center; gap:0.75rem;">
@@ -537,6 +605,28 @@
 
     let selectedFile = null;
     let parsedRows = [];
+    let selectedMode = 'sticker';
+
+    // ——— Mode Selector ———
+    const modeInputs = document.querySelectorAll('input[name="mode"]');
+    modeInputs.forEach(input => {
+      input.addEventListener('change', () => {
+        selectedMode = input.value;
+        const maxRows = selectedMode === 'sticker' ? '5.000' : '20.000';
+        $('#uploadMaxText').textContent = 'or click to browse — Max ' + maxRows + ' rows';
+        // Re-validate if file already loaded
+        if (parsedRows.length > 0) {
+          const limit = selectedMode === 'sticker' ? 5000 : 20000;
+          if (parsedRows.length > limit) {
+            showError('Terlalu banyak data (' + parsedRows.length + ' baris). Maksimal ' + maxRows + ' untuk mode ini.');
+            generateBtn.disabled = true;
+          } else {
+            hideError();
+            generateBtn.disabled = false;
+          }
+        }
+      });
+    });
 
     // ——— Drag & Drop ———
     uploadZone.addEventListener('dragover', (e) => {
@@ -625,8 +715,10 @@
           return;
         }
 
-        if (dataLines.length > 5000) {
-          showError(`Terlalu banyak data (${dataLines.length} baris). Maksimal 5.000.`);
+        const maxLimit = selectedMode === 'sticker' ? 5000 : 20000;
+        const maxLabel = selectedMode === 'sticker' ? '5.000' : '20.000';
+        if (dataLines.length > maxLimit) {
+          showError(`Terlalu banyak data (${dataLines.length} baris). Maksimal ${maxLabel} untuk mode ini.`);
           resetUpload();
           return;
         }
@@ -674,6 +766,7 @@
       try {
         const formData = new FormData();
         formData.append('file', selectedFile);
+        formData.append('mode', selectedMode);
 
         // Start generation with progress polling
         const startTime = Date.now();
@@ -710,7 +803,8 @@
         // Extract stats from headers
         const totalItems = response.headers.get('X-Total-Items') || parsedRows.length;
         const successCount = response.headers.get('X-Success-Count') || totalItems;
-        const totalSheets = response.headers.get('X-Total-Sheets') || '?';
+        const totalSheets = response.headers.get('X-Total-Sheets') || '0';
+        const respMode = response.headers.get('X-Mode') || selectedMode;
 
         setTimeout(() => {
           progressSection.classList.remove('show');
@@ -719,7 +813,14 @@
           $('#statTotal').textContent = totalItems;
           $('#statSuccess').textContent = successCount;
           $('#statTime').textContent = duration + 's';
-          $('#statSheets').textContent = totalSheets;
+
+          // Show print sheets stat only for sticker mode
+          if (respMode === 'sticker' && parseInt(totalSheets) > 0) {
+            $('#statSheets').textContent = totalSheets;
+            $('#statSheetsCard').style.display = '';
+          } else {
+            $('#statSheetsCard').style.display = 'none';
+          }
 
           // Download handler
           const downloadBtn = $('#downloadBtn');
