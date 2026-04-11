@@ -210,104 +210,115 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: 'Sticker template (sticker.png) not found on server.' });
     }
 
-    // Generate all QR stickers in memory
-    const stickerBuffers = [];
-    const results = [];
-    const BATCH = 50;
-
-    for (let i = 0; i < items.length; i += BATCH) {
-      const batch = items.slice(i, i + BATCH);
-      const batchResults = await Promise.all(
-        batch.map(async (data, j) => {
-          try {
-            const buf = await generateQRSticker(data, stickerBuffer);
-            stickerBuffers[i + j] = buf;
-            return { success: true };
-          } catch (err) {
-            stickerBuffers[i + j] = null;
-            return { success: false, error: err.message };
-          }
-        })
-      );
-      results.push(...batchResults);
-    }
-
-    const successCount = results.filter(r => r.success).length;
-
-    // Generate print sheets
+    // Pre-calculate print sheet layout
     const ps = CONFIG.printSheet;
     const mmToPx = (mm) => Math.round(mm / 25.4 * ps.dpi);
     const stickerW = mmToPx(ps.stickerWidthMM);
     const stickerH = mmToPx(ps.stickerHeightMM);
     const pageW = mmToPx(ps.pageWidthMM);
     const pageH = mmToPx(ps.pageHeightMM);
-    const margin = mmToPx(ps.marginMM);
+    const marginPx = mmToPx(ps.marginMM);
     const gap = mmToPx(ps.gapMM);
-    const usableW = pageW - 2 * margin;
-    const usableH = pageH - 2 * margin;
+    const usableW = pageW - 2 * marginPx;
+    const usableH = pageH - 2 * marginPx;
     const cols = Math.floor((usableW + gap) / (stickerW + gap));
     const rows = Math.floor((usableH + gap) / (stickerH + gap));
     const perSheet = cols * rows;
     const totalSheets = Math.ceil(items.length / perSheet);
 
-    const sheetBuffers = [];
-    // Only generate sheets for successfully created stickers
-    const validBuffers = stickerBuffers.filter(b => b !== null);
+    // ── Stream-based processing: per-sheet batch ──
+    // Instead of holding ALL sticker buffers in memory, process one sheet's
+    // worth of stickers at a time, append to ZIP, then release.
+    const results = new Array(items.length);
+    let successCount = 0;
+    const CONCURRENCY = 20;
 
-    for (let s = 0; s < totalSheets; s++) {
-      try {
-        const result = await generatePrintSheet(validBuffers, s * perSheet);
-        sheetBuffers.push(result.buffer);
-      } catch {
-        // Skip failed sheets
-      }
-    }
-
-    // Create ZIP in memory
     const zipChunks = [];
-    await new Promise((resolve, reject) => {
-      const archive = archiver('zip', { zlib: { level: 6 } });
-      archive.on('data', chunk => zipChunks.push(chunk));
+    const archive = archiver('zip', { zlib: { level: 5 } });
+    archive.on('data', chunk => zipChunks.push(chunk));
+    const archiveFinished = new Promise((resolve, reject) => {
       archive.on('end', resolve);
       archive.on('error', reject);
-
-      // Add QR stickers
-      stickerBuffers.forEach((buf, i) => {
-        if (buf) {
-          archive.append(buf, { name: `qr-${String(i + 1).padStart(5, '0')}.png` });
-        }
-      });
-
-      // Add print sheets
-      sheetBuffers.forEach((buf, i) => {
-        archive.append(buf, { name: `print-sheets/sheet-${String(i + 1).padStart(3, '0')}.png` });
-      });
-
-      // Add manifest
-      const manifest = {
-        generatedAt: new Date().toISOString(),
-        totalItems: items.length,
-        successCount,
-        failedCount: items.length - successCount,
-        printSheets: totalSheets,
-        items: items.map((data, i) => ({
-          index: i + 1,
-          data,
-          filename: `qr-${String(i + 1).padStart(5, '0')}.png`,
-          status: results[i].success ? 'success' : 'failed'
-        }))
-      };
-      archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
-
-      // Add CSV mapping
-      const csvLines = ['Index,Data,Filename,Status'];
-      manifest.items.forEach(item => {
-        csvLines.push(`${item.index},"${item.data}",${item.filename},${item.status}`);
-      });
-      archive.append(csvLines.join('\n'), { name: 'mapping.csv' });
-
-      archive.finalize();
     });
+
+    let sheetNum = 0;
+
+    for (let batchStart = 0; batchStart < items.length; batchStart += perSheet) {
+      const batchEnd = Math.min(batchStart + perSheet, items.length);
+      const batchItems = items.slice(batchStart, batchEnd);
+      const batchStickerBuffers = new Array(batchItems.length);
+
+      // Generate QR stickers for this sheet's batch with limited concurrency
+      for (let c = 0; c < batchItems.length; c += CONCURRENCY) {
+        const chunk = batchItems.slice(c, c + CONCURRENCY);
+        const chunkResults = await Promise.all(
+          chunk.map(async (data, j) => {
+            const localIdx = c + j;
+            const globalIdx = batchStart + localIdx;
+            try {
+              const buf = await generateQRSticker(data, stickerBuffer);
+              return { localIdx, globalIdx, buf, success: true };
+            } catch (err) {
+              return { localIdx, globalIdx, buf: null, success: false, error: err.message };
+            }
+          })
+        );
+        for (const r of chunkResults) {
+          results[r.globalIdx] = { success: r.success };
+          batchStickerBuffers[r.localIdx] = r.buf;
+          if (r.success) successCount++;
+          // Append individual sticker to ZIP immediately
+          if (r.buf) {
+            archive.append(r.buf, { name: `qr-${String(r.globalIdx + 1).padStart(5, '0')}.png` });
+          }
+        }
+      }
+
+      // Generate print sheet from this batch's stickers
+      const validBatchBuffers = batchStickerBuffers.filter(b => b !== null);
+      if (validBatchBuffers.length > 0) {
+        try {
+          const sheetResult = await generatePrintSheet(validBatchBuffers, 0);
+          sheetNum++;
+          archive.append(sheetResult.buffer, {
+            name: `print-sheets/sheet-${String(sheetNum).padStart(3, '0')}.png`
+          });
+        } catch {
+          sheetNum++;
+        }
+      }
+      // Release batch buffers — let GC reclaim memory
+      batchStickerBuffers.length = 0;
+    }
+
+    // Release sticker template
+    stickerBuffer = null;
+
+    // Add manifest
+    const manifest = {
+      generatedAt: new Date().toISOString(),
+      totalItems: items.length,
+      successCount,
+      failedCount: items.length - successCount,
+      printSheets: totalSheets,
+      items: items.map((data, i) => ({
+        index: i + 1,
+        data,
+        filename: `qr-${String(i + 1).padStart(5, '0')}.png`,
+        status: results[i] && results[i].success ? 'success' : 'failed'
+      }))
+    };
+    archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
+
+    // Add CSV mapping
+    const csvLines = ['Index,Data,Filename,Status'];
+    manifest.items.forEach(item => {
+      csvLines.push(`${item.index},"${item.data}",${item.filename},${item.status}`);
+    });
+    archive.append(csvLines.join('\n'), { name: 'mapping.csv' });
+
+    archive.finalize();
+    await archiveFinished;
 
     const zipBuffer = Buffer.concat(zipChunks);
 
