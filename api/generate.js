@@ -32,7 +32,8 @@ const CONFIG = {
     stickerWidthMM: 20,
     stickerHeightMM: 12.5
   },
-  limits: { 'qr-only': 20000, 'sticker': 5000 }
+  limits: { 'qr-only': 20000, 'sticker': 5000 },
+  batchLimits: { 'qr-only': 2500, 'sticker': 500 }
 };
 
 /**
@@ -81,6 +82,24 @@ function parseMultipart(req) {
       }
       if (!result.content) return reject(new Error('No file found'));
       resolve(result);
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Parse JSON body from request (for batch mode)
+ */
+function parseJSON(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
+      } catch (e) {
+        reject(new Error('Invalid JSON body'));
+      }
     });
     req.on('error', reject);
   });
@@ -162,15 +181,31 @@ module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
   try {
-    const { content, mode } = await parseMultipart(req);
-    const items = parseCSV(content);
-    const m = (mode === 'sticker' || mode === 'qr-only') ? mode : 'sticker';
-    const maxItems = CONFIG.limits[m];
+    const ct = req.headers['content-type'] || '';
+    let items, m, globalStartIndex = 0, sheetStartIndex = 0, isBatch = false;
+
+    if (ct.includes('application/json')) {
+      // Batch mode — JSON body with items array
+      const body = await parseJSON(req);
+      items = body.items || [];
+      m = body.mode || 'sticker';
+      globalStartIndex = body.globalStartIndex || 0;
+      sheetStartIndex = body.sheetStartIndex || 0;
+      isBatch = true;
+    } else {
+      // Legacy mode — multipart form data
+      const { content, mode } = await parseMultipart(req);
+      items = parseCSV(content);
+      m = mode;
+    }
+
+    m = (m === 'sticker' || m === 'qr-only') ? m : 'sticker';
+    const maxItems = isBatch ? (CONFIG.batchLimits[m] || 500) : CONFIG.limits[m];
 
     if (!items.length) return res.status(400).json({ error: 'CSV kosong atau hanya berisi header.' });
     if (items.length > maxItems) {
       return res.status(400).json({
-        error: `Terlalu banyak data (${items.length}). Maks ${maxItems.toLocaleString('id')} untuk mode ${m === 'sticker' ? 'Sticker' : 'QR Only'}.`
+        error: `Terlalu banyak data (${items.length}). Maks ${maxItems.toLocaleString('id')} ${isBatch ? 'per batch' : 'total'}.`
       });
     }
 
@@ -201,7 +236,7 @@ module.exports = async (req, res) => {
         }));
         for (const r of br) {
           results[r.idx] = { success: r.ok };
-          if (r.ok) { successCount++; archive.append(r.buf, { name: `qr-${String(r.idx + 1).padStart(5, '0')}.png` }); }
+          if (r.ok) { successCount++; archive.append(r.buf, { name: `qr-${String(globalStartIndex + r.idx + 1).padStart(5, '0')}.png` }); }
         }
       }
 
@@ -224,10 +259,9 @@ module.exports = async (req, res) => {
       const cols = Math.floor((pw - 2 * mg + gp) / (sw + gp));
       const rows = Math.floor((ph - 2 * mg + gp) / (sh + gp));
       const perSheet = cols * rows;
-      totalSheets = Math.ceil(items.length / perSheet);
 
       const C = 50;
-      let sheetNum = 0;
+      let sheetNum = sheetStartIndex;
 
       // Process in sheet-sized batches for memory efficiency
       for (let bs = 0; bs < items.length; bs += perSheet) {
@@ -252,7 +286,7 @@ module.exports = async (req, res) => {
             bufs[r.li] = r.buf;
             if (r.ok) {
               successCount++;
-              archive.append(r.buf, { name: `qr-${String(r.gi + 1).padStart(5, '0')}.png` });
+              archive.append(r.buf, { name: `qr-${String(globalStartIndex + r.gi + 1).padStart(5, '0')}.png` });
             }
           }
         }
@@ -263,34 +297,37 @@ module.exports = async (req, res) => {
           try {
             const s = await generatePrintSheet(valid, 0);
             sheetNum++;
+            totalSheets++;
             archive.append(s.buffer, { name: `print-sheets/sheet-${String(sheetNum).padStart(3, '0')}.png` });
-          } catch { sheetNum++; }
+          } catch { sheetNum++; totalSheets++; }
         }
         bufs.length = 0; // release for GC
       }
       tpl = null;
     }
 
-    // Add manifest
-    const manifest = {
-      generatedAt: new Date().toISOString(),
-      mode: m,
-      totalItems: items.length,
-      successCount,
-      failedCount: items.length - successCount,
-      printSheets: totalSheets,
-      items: items.map((data, i) => ({
-        index: i + 1,
-        data,
-        filename: `qr-${String(i + 1).padStart(5, '0')}.png`,
-        status: results[i] && results[i].success ? 'success' : 'failed'
-      }))
-    };
-    archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
+    // Add manifest (skip in batch mode — client generates it)
+    if (!isBatch) {
+      const manifest = {
+        generatedAt: new Date().toISOString(),
+        mode: m,
+        totalItems: items.length,
+        successCount,
+        failedCount: items.length - successCount,
+        printSheets: totalSheets,
+        items: items.map((data, i) => ({
+          index: i + 1,
+          data,
+          filename: `qr-${String(i + 1).padStart(5, '0')}.png`,
+          status: results[i] && results[i].success ? 'success' : 'failed'
+        }))
+      };
+      archive.append(JSON.stringify(manifest, null, 2), { name: 'manifest.json' });
 
-    const csv = ['Index,Data,Filename,Status'];
-    manifest.items.forEach(it => csv.push(`${it.index},"${it.data}",${it.filename},${it.status}`));
-    archive.append(csv.join('\n'), { name: 'mapping.csv' });
+      const csv = ['Index,Data,Filename,Status'];
+      manifest.items.forEach(it => csv.push(`${it.index},"${it.data}",${it.filename},${it.status}`));
+      archive.append(csv.join('\n'), { name: 'mapping.csv' });
+    }
 
     archive.finalize();
     await done;

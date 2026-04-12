@@ -7,6 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -607,6 +608,9 @@
     let parsedRows = [];
     let selectedMode = 'sticker';
 
+    const BATCH_SIZE = { 'sticker': 200, 'qr-only': 2000 };
+    const MAX_RETRIES = 2;
+
     // ——— Mode Selector ———
     const modeInputs = document.querySelectorAll('input[name="mode"]');
     modeInputs.forEach(input => {
@@ -748,7 +752,7 @@
       reader.readAsText(file);
     }
 
-    // ——— Generate ———
+    // ——— Generate (Batch Processing) ———
     generateBtn.addEventListener('click', async () => {
       if (!selectedFile || parsedRows.length === 0) return;
 
@@ -759,76 +763,140 @@
       $('#uploadCard').style.opacity = '0.5';
       $('#uploadCard').style.pointerEvents = 'none';
 
-      $('#progressLabel').textContent = 'Uploading file...';
+      $('#progressLabel').textContent = 'Preparing...';
       $('#progressPercent').textContent = '0%';
       $('#progressBar').style.width = '0%';
 
+      const startTime = Date.now();
+
       try {
-        const formData = new FormData();
-        formData.append('file', selectedFile);
-        formData.append('mode', selectedMode);
+        const batchSize = BATCH_SIZE[selectedMode];
+        const totalBatches = Math.ceil(parsedRows.length / batchSize);
+        const masterZip = new JSZip();
+        let totalSuccess = 0;
+        let totalSheets = 0;
+        let sheetOffset = 0;
 
-        // Start generation with progress polling
-        const startTime = Date.now();
+        for (let b = 0; b < totalBatches; b++) {
+          const start = b * batchSize;
+          const end = Math.min(start + batchSize, parsedRows.length);
+          const batchItems = parsedRows.slice(start, end);
 
-        const response = await fetch('/api/generate', {
-          method: 'POST',
-          body: formData
-        });
+          const batchPct = (b / totalBatches) * 85;
+          updateProgress(batchPct, 'Batch ' + (b + 1) + '/' + totalBatches + ' \u2014 item ' + (start + 1) + ' s/d ' + end + '...');
 
-        // Simulate progress while waiting
-        let progress = 0;
-        const progressInterval = setInterval(() => {
-          if (progress < 90) {
-            progress += Math.random() * 8;
-            progress = Math.min(progress, 90);
-            updateProgress(progress, 'Generating QR codes...');
+          let response;
+          let lastError;
+          for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            try {
+              response = await fetch('/api/generate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  items: batchItems,
+                  mode: selectedMode,
+                  globalStartIndex: start,
+                  sheetStartIndex: sheetOffset
+                })
+              });
+
+              if (response.ok) break;
+
+              const errBody = await response.json().catch(() => ({ error: 'Server error' }));
+              lastError = errBody.error || 'Server error: ' + response.status;
+
+              if (response.status >= 500 && attempt < MAX_RETRIES) {
+                updateProgress(batchPct, 'Batch ' + (b + 1) + ' gagal, retry ' + (attempt + 1) + '/' + MAX_RETRIES + '...');
+                await sleep(2000 * (attempt + 1));
+                continue;
+              }
+              throw new Error(lastError);
+            } catch (e) {
+              if (e instanceof TypeError && attempt < MAX_RETRIES) {
+                updateProgress(batchPct, 'Network error, retry ' + (attempt + 1) + '/' + MAX_RETRIES + '...');
+                await sleep(2000 * (attempt + 1));
+                lastError = e.message;
+                continue;
+              }
+              throw e.message ? e : new Error(lastError || 'Unknown error');
+            }
           }
-        }, 300);
 
-        if (!response.ok) {
-          clearInterval(progressInterval);
-          const err = await response.json().catch(() => ({ error: 'Server error' }));
-          throw new Error(err.error || `Server error: ${response.status}`);
+          // Extract batch stats from response headers
+          const batchSuccess = parseInt(response.headers.get('X-Success-Count') || '0');
+          const batchSheets = parseInt(response.headers.get('X-Total-Sheets') || '0');
+          totalSuccess += batchSuccess;
+          totalSheets += batchSheets;
+          sheetOffset += batchSheets;
+
+          // Merge batch ZIP into master ZIP
+          updateProgress((b + 0.5) / totalBatches * 85, 'Merging batch ' + (b + 1) + '...');
+          const batchBlob = await response.blob();
+          const batchZip = await JSZip.loadAsync(batchBlob);
+          for (const [fname, file] of Object.entries(batchZip.files)) {
+            if (!file.dir) {
+              masterZip.file(fname, await file.async('uint8array'));
+            }
+          }
         }
 
-        clearInterval(progressInterval);
-        updateProgress(95, 'Packaging ZIP...');
+        // Generate manifest client-side
+        updateProgress(87, 'Membuat manifest...');
+        const manifest = {
+          generatedAt: new Date().toISOString(),
+          mode: selectedMode,
+          totalItems: parsedRows.length,
+          successCount: totalSuccess,
+          failedCount: parsedRows.length - totalSuccess,
+          printSheets: totalSheets,
+          items: parsedRows.map((data, i) => ({
+            index: i + 1,
+            data: data,
+            filename: 'qr-' + String(i + 1).padStart(5, '0') + '.png',
+            status: masterZip.files['qr-' + String(i + 1).padStart(5, '0') + '.png'] ? 'success' : 'failed'
+          }))
+        };
+        masterZip.file('manifest.json', JSON.stringify(manifest, null, 2));
 
-        const blob = await response.blob();
+        const csvLines = ['Index,Data,Filename,Status'];
+        manifest.items.forEach(function(it) {
+          csvLines.push(it.index + ',"' + it.data + '",' + it.filename + ',' + it.status);
+        });
+        masterZip.file('mapping.csv', csvLines.join('\n'));
+
+        // Generate final ZIP
+        updateProgress(90, 'Membuat file ZIP...');
+        const blob = await masterZip.generateAsync(
+          { type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 5 } },
+          function(metadata) {
+            updateProgress(90 + (metadata.percent / 100) * 10, 'Kompres ZIP... ' + Math.round(metadata.percent) + '%');
+          }
+        );
+
         const duration = ((Date.now() - startTime) / 1000).toFixed(1);
-
-        updateProgress(100, 'Complete!');
-
-        // Extract stats from headers
-        const totalItems = response.headers.get('X-Total-Items') || parsedRows.length;
-        const successCount = response.headers.get('X-Success-Count') || totalItems;
-        const totalSheets = response.headers.get('X-Total-Sheets') || '0';
-        const respMode = response.headers.get('X-Mode') || selectedMode;
+        updateProgress(100, 'Selesai!');
 
         setTimeout(() => {
           progressSection.classList.remove('show');
           resultSection.classList.add('show');
 
-          $('#statTotal').textContent = totalItems;
-          $('#statSuccess').textContent = successCount;
+          $('#statTotal').textContent = parsedRows.length;
+          $('#statSuccess').textContent = totalSuccess;
           $('#statTime').textContent = duration + 's';
 
-          // Show print sheets stat only for sticker mode
-          if (respMode === 'sticker' && parseInt(totalSheets) > 0) {
+          if (selectedMode === 'sticker' && totalSheets > 0) {
             $('#statSheets').textContent = totalSheets;
             $('#statSheetsCard').style.display = '';
           } else {
             $('#statSheetsCard').style.display = 'none';
           }
 
-          // Download handler
           const downloadBtn = $('#downloadBtn');
           downloadBtn.onclick = () => {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `qr-codes-${Date.now()}.zip`;
+            a.download = 'qr-codes-' + Date.now() + '.zip';
             a.click();
             URL.revokeObjectURL(url);
           };
@@ -839,13 +907,17 @@
 
       } catch (err) {
         progressSection.classList.remove('show');
-        showError('❌ ' + err.message);
+        showError('\u274C ' + err.message);
       } finally {
         $('#uploadCard').style.opacity = '1';
         $('#uploadCard').style.pointerEvents = 'auto';
         generateBtn.disabled = false;
       }
     });
+
+    function sleep(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
 
     function updateProgress(percent, label) {
       $('#progressBar').style.width = percent + '%';
